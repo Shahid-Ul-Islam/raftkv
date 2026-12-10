@@ -41,8 +41,12 @@ type Config struct {
 	QueueSize    int           // per-peer outbound queue (default 1024)
 	DialTimeout  time.Duration // default 500ms
 	WriteTimeout time.Duration // default 2s
-	MaxBackoff   time.Duration // max redial backoff (default 1s)
-	Logger       *slog.Logger  // default: discard
+	// MaxBackoff caps the redial backoff (default 100ms). Keep it below
+	// the minimum election timeout: otherwise a restarted peer can go
+	// longer than its election timeout without hearing from the leader,
+	// start an election, and (without pre-vote) depose a healthy leader.
+	MaxBackoff time.Duration
+	Logger     *slog.Logger // default: discard
 }
 
 // Transport is a TCP raft.Transport.
@@ -77,7 +81,7 @@ func New(cfg Config) (*Transport, error) {
 		cfg.WriteTimeout = 2 * time.Second
 	}
 	if cfg.MaxBackoff == 0 {
-		cfg.MaxBackoff = time.Second
+		cfg.MaxBackoff = 100 * time.Millisecond
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
