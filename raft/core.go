@@ -125,6 +125,7 @@ type progress struct {
 	next    uint64
 	match   uint64
 	probing bool
+	hbMatch uint64 // match as of the previous heartbeat
 }
 
 // storageError wraps a Storage failure so it can unwind out of deep
@@ -449,19 +450,22 @@ func (c *Core) appendLeader(ents []Entry) {
 	}
 }
 
-// heartbeat sends AppendEntries to every follower. For a pipelining
-// follower with unacknowledged entries it first rewinds next to match+1:
-// those entries may have been lost, and a heartbeat interval is much longer
-// than a round trip, so resending them is cheap insurance.
+// heartbeat sends AppendEntries to every follower. If a pipelining
+// follower has unacknowledged entries and has acknowledged nothing since
+// the previous heartbeat, the last message(s) to it were probably lost and
+// nothing later will provoke a rejection, so next is rewound to match+1 to
+// resend them. (A follower that is still acknowledging is left alone: its
+// entries are merely slow, e.g. waiting on fsync.)
 func (c *Core) heartbeat() {
 	for _, p := range c.peers {
 		if p == c.id {
 			continue
 		}
 		pr := c.progress[p]
-		if !pr.probing && pr.next > pr.match+1 {
+		if !pr.probing && pr.next > pr.match+1 && pr.match == pr.hbMatch {
 			pr.next = pr.match + 1
 		}
+		pr.hbMatch = pr.match
 		c.sendAppend(p)
 	}
 }
