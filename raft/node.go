@@ -47,6 +47,18 @@ type Node struct {
 	applyQ    []Entry
 	applyDone bool
 	committed chan Entry
+
+	// Apply backlog: entries handed to the applier queue but not yet taken
+	// from the Committed channel's buffer side (approximately: entries
+	// sitting in the channel buffer count as delivered).
+	enqueued, delivered atomic.Uint64
+	backlogPeak         atomic.Uint64
+}
+
+// ApplyBacklog reports how many committed entries are waiting to be
+// delivered on Committed, and the highest value seen since start.
+func (n *Node) ApplyBacklog() (current, peak uint64) {
+	return n.enqueued.Load() - n.delivered.Load(), n.backlogPeak.Load()
 }
 
 type proposal struct {
@@ -235,6 +247,10 @@ func (n *Node) flush() error {
 		n.applyQ = append(n.applyQ, ents...)
 		n.applyCond.Signal()
 		n.applyMu.Unlock()
+		backlog := n.enqueued.Add(uint64(len(ents))) - n.delivered.Load()
+		if backlog > n.backlogPeak.Load() {
+			n.backlogPeak.Store(backlog) // only this goroutine writes it
+		}
 	}
 	n.publishStatus()
 	return nil
@@ -264,6 +280,7 @@ func (n *Node) deliverCommitted() {
 		for _, e := range q {
 			select {
 			case n.committed <- e:
+				n.delivered.Add(1)
 			case <-n.done:
 				return
 			}
