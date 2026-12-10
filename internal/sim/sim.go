@@ -83,6 +83,16 @@ type Cluster struct {
 	cut   map[[2]raft.NodeID]bool
 	Drop  float64 // current drop rate; starts at Options.DropRate
 
+	// CrashAfterVote is the probability that a node crashes immediately
+	// after granting a vote (the reply has already been sent). It restarts
+	// after a random delay in [RestartMin, RestartMax] substeps; 0 means at
+	// once, so requests already in flight to it are not lost. This aims
+	// faults at the window where a node that forgot its vote on restart
+	// could vote twice in one term.
+	CrashAfterVote         float64
+	RestartMin, RestartMax int
+	restartAt              map[raft.NodeID]int64
+
 	// Invariant bookkeeping.
 	leaderOf  map[uint64]raft.NodeID // term -> leader (Election Safety)
 	wasLeader map[raft.NodeID]uint64 // term in which node was last seen leading
@@ -182,6 +192,7 @@ func (c *Cluster) Crash(id raft.NodeID) {
 
 // Restart boots id again from its storage.
 func (c *Cluster) Restart(id raft.NodeID) {
+	delete(c.restartAt, id)
 	if c.cores[id] != nil {
 		return
 	}
@@ -240,6 +251,12 @@ func (c *Cluster) Heal() {
 // whose tick falls on this substep tick, in random order.
 func (c *Cluster) Step() {
 	c.now++
+	for _, id := range c.IDs {
+		if at, ok := c.restartAt[id]; ok && at <= c.now {
+			delete(c.restartAt, id)
+			c.Restart(id)
+		}
+	}
 	for len(c.queue) > 0 && c.queue[0].at <= c.now {
 		f := heap.Pop(&c.queue).(*flight)
 		m := f.m
@@ -291,7 +308,11 @@ func (c *Cluster) RunUntil(maxTicks int, cond func() bool) bool {
 // afterEvent collects output from id and checks invariants.
 func (c *Cluster) afterEvent(id raft.NodeID) {
 	core := c.cores[id]
+	grantedVote := false
 	for _, m := range core.Messages() {
+		if m.Type == raft.MsgVoteResp && m.Success {
+			grantedVote = true
+		}
 		c.Stats.Sent++
 		if c.cut[[2]raft.NodeID{m.From, m.To}] || (c.Drop > 0 && c.rng.Float64() < c.Drop) {
 			c.Stats.Dropped++
@@ -303,6 +324,19 @@ func (c *Cluster) afterEvent(id raft.NodeID) {
 		heap.Push(&c.queue, &flight{at: c.now + int64(delay), tie: c.rng.Uint64(), m: m})
 	}
 	c.checkNode(id)
+	if grantedVote && c.CrashAfterVote > 0 && c.rng.Float64() < c.CrashAfterVote {
+		c.tracef("crash after granting a vote:")
+		c.Crash(id)
+		if c.restartAt == nil {
+			c.restartAt = map[raft.NodeID]int64{}
+		}
+		lo, hi := c.RestartMin, max(c.RestartMax, c.RestartMin)
+		if d := lo + c.rng.IntN(hi-lo+1); d == 0 {
+			c.Restart(id) // immediate reboot: only volatile state is lost
+		} else {
+			c.restartAt[id] = c.now + int64(d)
+		}
+	}
 }
 
 // ---------------------------------------------------------------------------

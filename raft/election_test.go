@@ -386,9 +386,8 @@ func healAll(c *sim.Cluster) {
 	}
 }
 
-// TestElectionCrashChurn crashes and restarts nodes every few substeps,
-// mostly during elections, so that a node often crashes right after voting.
-// A node that forgot its vote on restart could then vote twice in a term.
+// TestElectionCrashChurn crashes and restarts random nodes every few
+// substeps, then requires the cluster to recover.
 func TestElectionCrashChurn(t *testing.T) {
 	sim.Seeds(t, func(t *testing.T, seed uint64) {
 		c := sim.New(t, seed, sim.Options{N: 3, ElectionTick: 5})
@@ -407,6 +406,28 @@ func TestElectionCrashChurn(t *testing.T) {
 		healAll(c)
 		if !c.RunUntil(300, func() bool { _, ok := c.StableLeader(); return ok }) {
 			c.Fatalf("no stable leader after churn")
+		}
+	})
+}
+
+// TestElectionCrashAfterVote aims crashes at the moment a node has just
+// granted a vote: it crashes as soon as the reply is sent and reboots at
+// once, so a second candidate's request in the same term reaches it after
+// the reboot. A node that did not persist votedFor before replying would
+// then vote twice in one term, and two leaders could be elected.
+//
+// The very short election timeout is deliberate: it makes split votes, and
+// therefore several candidates per term, the normal case. Measured against
+// a build that does not persist votedFor, this test fails in 200 of 200
+// seeds; without the crash-after-vote bias it fails in 0 of 200. Clusters
+// this twitchy rarely settle on a leader, so only safety is checked here.
+func TestElectionCrashAfterVote(t *testing.T) {
+	sim.Seeds(t, func(t *testing.T, seed uint64) {
+		c := sim.New(t, seed, sim.Options{N: 5, ElectionTick: 2})
+		c.CrashAfterVote = 1.0 // RestartMin = RestartMax = 0: immediate reboot
+		c.RunTicks(300)
+		if c.Stats.Crashes < 10 {
+			c.Fatalf("only %d crash-after-vote events; test is not exercising anything", c.Stats.Crashes)
 		}
 	})
 }
