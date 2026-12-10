@@ -327,7 +327,7 @@ func TestSingleNodeCommitsImmediately(t *testing.T) {
 	if err != nil || idx != 2 || term != 1 {
 		t.Fatalf("Propose = %d, %d, %v", idx, term, err)
 	}
-	ents, _ := c.CommittedEntries()
+	ents, _ := c.CommittedEntries(0)
 	if len(ents) != 3 || ents[0].Type != raft.EntryNoOp || string(ents[2].Data) != "b" {
 		t.Fatalf("committed %v", ents)
 	}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -339,5 +340,89 @@ func TestNodeStopsOnStorageFailure(t *testing.T) {
 	}
 	if _, ok := <-n.Committed(); ok {
 		t.Fatal("committed channel not closed")
+	}
+}
+
+// replayBacklogPeak restarts a single node whose log already holds n
+// committed entries (it elects itself and commits them all at once), reads
+// Committed slowly, and returns the largest apply backlog seen (by sampling
+// and by the node's own counter).
+func replayBacklogPeak(t *testing.T, n int, maxBacklog int) (sampled, counted uint64) {
+	t.Helper()
+	s := raft.NewMemoryStorage()
+	ents := make([]raft.Entry, n)
+	for i := range ents {
+		ents[i] = raft.Entry{Index: uint64(i + 1), Term: 1, Data: []byte(fmt.Sprintf("e%d", i+1))}
+	}
+	s.Append(ents)
+	s.SetHardState(raft.HardState{Term: 1})
+	node, err := raft.StartNode(raft.NodeConfig{
+		Config:          raft.Config{ID: "n1", Peers: []raft.NodeID{"n1"}, Storage: s},
+		Transport:       memnet.New(1).Endpoint("n1"),
+		TickInterval:    time.Millisecond,
+		MaxApplyBacklog: maxBacklog,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer node.Stop()
+
+	var peak atomic.Uint64
+	stopSampling := make(chan struct{})
+	sampled2 := make(chan struct{})
+	go func() {
+		defer close(sampled2)
+		for {
+			select {
+			case <-stopSampling:
+				return
+			default:
+			}
+			if cur, _ := node.ApplyBacklog(); cur > peak.Load() {
+				peak.Store(cur)
+			}
+			time.Sleep(50 * time.Microsecond)
+		}
+	}()
+	want := uint64(n + 1) // + the leader's no-op
+	timeout := time.After(30 * time.Second)
+	for next := uint64(1); next <= want; next++ {
+		select {
+		case e := <-node.Committed():
+			if e.Index != next {
+				t.Fatalf("got index %d, want %d", e.Index, next)
+			}
+			if next <= uint64(n) && string(e.Data) != fmt.Sprintf("e%d", next) {
+				t.Fatalf("entry %d has data %q", next, e.Data)
+			}
+		case <-timeout:
+			t.Fatalf("replay stalled at %d of %d", next, want)
+		}
+		if next%50 == 0 {
+			time.Sleep(time.Millisecond) // slow consumer
+		}
+	}
+	close(stopSampling)
+	<-sampled2
+	_, counted = node.ApplyBacklog()
+	return peak.Load(), counted
+}
+
+func TestReplayApplyBacklogIsBounded(t *testing.T) {
+	const n = 5000
+	sampled, counted := replayBacklogPeak(t, n, 0) // default 256
+	t.Logf("replay of %d entries: backlog peak sampled %d, counted %d (limit 256)", n, sampled, counted)
+	if sampled > 256 || counted > 256 {
+		t.Fatalf("backlog exceeded 256: sampled %d, counted %d", sampled, counted)
+	}
+	if counted < 128 {
+		t.Fatalf("backlog peak %d: chunks are not being used (slow consumer should fill them)", counted)
+	}
+	// Control: with the limit effectively off, the same replay piles the
+	// whole log into the backlog, so the measurement above is meaningful.
+	_, uncapped := replayBacklogPeak(t, n, 1<<30)
+	t.Logf("control with no cap: counted peak %d", uncapped)
+	if uncapped < n {
+		t.Fatalf("control: uncapped peak %d, expected about %d", uncapped, n+1)
 	}
 }

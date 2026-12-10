@@ -19,6 +19,11 @@ type NodeConfig struct {
 	// MaxProposalBatch caps how many queued proposals are appended (and
 	// fsynced) together (default 256).
 	MaxProposalBatch int
+	// MaxApplyBacklog caps how many committed entries may wait between Raft
+	// and the consumer of Committed (default 256). Entries are read from
+	// the log in chunks as the consumer catches up, so replaying a long log
+	// after a restart does not load it all into memory at once.
+	MaxApplyBacklog int
 }
 
 // ErrStopped is returned by a Node that has stopped.
@@ -46,11 +51,11 @@ type Node struct {
 	applyCond *sync.Cond
 	applyQ    []Entry
 	applyDone bool
-	committed chan Entry
+	committed chan Entry    // unbuffered: a send completes when the consumer has the entry
+	applyWake chan struct{} // applier -> run loop: backlog has room again
 
-	// Apply backlog: entries handed to the applier queue but not yet taken
-	// from the Committed channel's buffer side (approximately: entries
-	// sitting in the channel buffer count as delivered).
+	// Apply backlog: entries taken from the Core but not yet received by
+	// the consumer of Committed. Never exceeds MaxApplyBacklog.
 	enqueued, delivered atomic.Uint64
 	backlogPeak         atomic.Uint64
 }
@@ -58,7 +63,8 @@ type Node struct {
 // ApplyBacklog reports how many committed entries are waiting to be
 // delivered on Committed, and the highest value seen since start.
 func (n *Node) ApplyBacklog() (current, peak uint64) {
-	return n.enqueued.Load() - n.delivered.Load(), n.backlogPeak.Load()
+	d := n.delivered.Load() // load delivered first: enqueued >= delivered always
+	return n.enqueued.Load() - d, n.backlogPeak.Load()
 }
 
 type proposal struct {
@@ -88,6 +94,9 @@ func StartNode(cfg NodeConfig) (*Node, error) {
 	if cfg.MaxProposalBatch == 0 {
 		cfg.MaxProposalBatch = 256
 	}
+	if cfg.MaxApplyBacklog == 0 {
+		cfg.MaxApplyBacklog = 256
+	}
 	core, err := NewCore(cfg.Config)
 	if err != nil {
 		return nil, err
@@ -99,7 +108,8 @@ func StartNode(cfg NodeConfig) (*Node, error) {
 		propc:     make(chan proposal, cfg.MaxProposalBatch),
 		stopc:     make(chan struct{}),
 		done:      make(chan struct{}),
-		committed: make(chan Entry, 64),
+		committed: make(chan Entry),
+		applyWake: make(chan struct{}, 1),
 	}
 	n.applyCond = sync.NewCond(&n.applyMu)
 	n.publishStatus()
@@ -115,8 +125,9 @@ func (n *Node) Status() Status { return *n.status.Load() }
 // from index 1 on every start (there are no snapshots yet, so the state
 // machine is rebuilt by replay). The channel is closed after the node stops.
 //
-// The consumer must keep reading; a slow consumer does not block Raft (the
-// queue in between is unbounded) but delays everything it applies.
+// The consumer must keep reading. A slow consumer does not block Raft:
+// at most MaxApplyBacklog entries wait in between, and the rest stay in the
+// log until there is room.
 func (n *Node) Committed() <-chan Entry { return n.committed }
 
 // Propose submits data to the log if this node is the leader. On success it
@@ -186,6 +197,8 @@ func (n *Node) run() {
 			err = n.core.Step(m)
 		case p := <-n.propc:
 			err = n.propose(p)
+		case <-n.applyWake:
+			// The consumer made room; flush below fetches more entries.
 		}
 		if err == nil {
 			err = n.flush()
@@ -238,18 +251,28 @@ func (n *Node) flush() error {
 	for _, m := range n.core.Messages() {
 		n.tr.Send(m)
 	}
-	ents, err := n.core.CommittedEntries()
-	if err != nil {
-		return err
-	}
-	if len(ents) > 0 {
-		n.applyMu.Lock()
-		n.applyQ = append(n.applyQ, ents...)
-		n.applyCond.Signal()
-		n.applyMu.Unlock()
-		backlog := n.enqueued.Add(uint64(len(ents))) - n.delivered.Load()
-		if backlog > n.backlogPeak.Load() {
-			n.backlogPeak.Store(backlog) // only this goroutine writes it
+	// Hand over committed entries, but never more than MaxApplyBacklog
+	// outstanding. Anything beyond stays in the log; the applier wakes us
+	// via applyWake when it has drained half the backlog.
+	d := n.delivered.Load()
+	room := int64(n.cfg.MaxApplyBacklog) - int64(n.enqueued.Load()-d)
+	if room > 0 {
+		ents, err := n.core.CommittedEntries(int(room))
+		if err != nil {
+			return err
+		}
+		if len(ents) > 0 {
+			// Count before the applier can see them, so that
+			// enqueued >= delivered holds at every instant.
+			d := n.delivered.Load()
+			backlog := n.enqueued.Add(uint64(len(ents))) - d
+			if backlog > n.backlogPeak.Load() {
+				n.backlogPeak.Store(backlog) // only this goroutine writes it
+			}
+			n.applyMu.Lock()
+			n.applyQ = append(n.applyQ, ents...)
+			n.applyCond.Signal()
+			n.applyMu.Unlock()
 		}
 	}
 	n.publishStatus()
@@ -261,8 +284,8 @@ func (n *Node) publishStatus() {
 	n.status.Store(&st)
 }
 
-// deliverCommitted moves entries from the unbounded queue to the committed
-// channel, so a slow consumer never blocks the Raft goroutine.
+// deliverCommitted moves entries from the backlog to the committed channel,
+// so a slow consumer never blocks the Raft goroutine.
 func (n *Node) deliverCommitted() {
 	defer close(n.committed)
 	for {
@@ -280,7 +303,13 @@ func (n *Node) deliverCommitted() {
 		for _, e := range q {
 			select {
 			case n.committed <- e:
-				n.delivered.Add(1)
+				backlog := n.enqueued.Load() - n.delivered.Add(1)
+				if backlog <= uint64(n.cfg.MaxApplyBacklog/2) {
+					select {
+					case n.applyWake <- struct{}{}:
+					default:
+					}
+				}
 			case <-n.done:
 				return
 			}

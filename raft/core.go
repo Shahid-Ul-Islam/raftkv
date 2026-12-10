@@ -187,22 +187,26 @@ func (c *Core) Messages() []Message {
 	return m
 }
 
-// CommittedEntries returns the committed entries that have not been
-// returned before, in log order, and marks them applied. The caller must
-// apply them to its state machine in this order.
-func (c *Core) CommittedEntries() ([]Entry, error) {
+// CommittedEntries returns up to max committed entries that have not been
+// returned before (all of them if max <= 0), in log order, and marks them
+// applied. The caller must apply them to its state machine in this order.
+func (c *Core) CommittedEntries(max int) ([]Entry, error) {
 	if c.broken != nil {
 		return nil, c.broken
 	}
 	if c.applied >= c.commit {
 		return nil, nil
 	}
-	ents, err := c.storage.Entries(c.applied+1, c.commit+1)
+	hi := c.commit
+	if max > 0 {
+		hi = min(hi, c.applied+uint64(max))
+	}
+	ents, err := c.storage.Entries(c.applied+1, hi+1)
 	if err != nil {
 		c.fail(err)
 		return nil, c.broken
 	}
-	c.applied = c.commit
+	c.applied = hi
 	return ents, nil
 }
 

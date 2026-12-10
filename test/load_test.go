@@ -210,6 +210,12 @@ func TestSustainedLoad(t *testing.T) {
 		}
 	}
 
+	for id, p := range peakNode {
+		if p > 256 {
+			t.Errorf("%s: apply backlog peaked at %d, above the 256 cap", id, p)
+		}
+	}
+
 	// Report.
 	lats := make([]time.Duration, len(acks))
 	perSec := make([]int, int(elapsed/time.Second)+1)

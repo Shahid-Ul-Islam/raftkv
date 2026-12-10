@@ -377,7 +377,7 @@ func (c *Cluster) checkNode(id raft.NodeID) {
 // collectApplied drains committed entries from id and checks State Machine
 // Safety: every node applies the same entry at each index.
 func (c *Cluster) collectApplied(id raft.NodeID) {
-	ents, err := c.cores[id].CommittedEntries()
+	ents, err := c.cores[id].CommittedEntries(0)
 	if err != nil {
 		c.fatalf("%s CommittedEntries: %v", id, err)
 	}
