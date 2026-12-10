@@ -450,12 +450,17 @@ func (c *Core) appendLeader(ents []Entry) {
 	}
 }
 
-// heartbeat sends AppendEntries to every follower. If a pipelining
-// follower has unacknowledged entries and has acknowledged nothing since
-// the previous heartbeat, the last message(s) to it were probably lost and
-// nothing later will provoke a rejection, so next is rewound to match+1 to
-// resend them. (A follower that is still acknowledging is left alone: its
-// entries are merely slow, e.g. waiting on fsync.)
+// heartbeat sends AppendEntries to every follower.
+//
+// Lost messages to a pipelining follower do not need special handling for
+// correctness: the heartbeat carries PrevLogIndex = next-1, which a follower
+// missing those entries rejects, and the leader backtracks. As a latency
+// optimisation, if the follower has unacknowledged entries and acknowledged
+// nothing since the previous heartbeat, next is rewound to match+1 so the
+// entries are resent now instead of one rejection round trip later. A
+// follower that is still acknowledging is left alone: its entries are
+// probably just slow (e.g. waiting on fsync), and resending them would only
+// duplicate work.
 func (c *Core) heartbeat() {
 	for _, p := range c.peers {
 		if p == c.id {

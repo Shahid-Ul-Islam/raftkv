@@ -463,3 +463,96 @@ func TestRestartWholeCluster(t *testing.T) {
 		}
 	})
 }
+
+// TestLostTailIsResentOnHeartbeat: the only message carrying a new entry to
+// one follower is lost and no further proposals arrive. The next heartbeat
+// must get the entry to it.
+func TestLostTailIsResentOnHeartbeat(t *testing.T) {
+	p := newPump(t,
+		map[raft.NodeID][]uint64{"n1": {}, "n2": {}, "n3": {}},
+		map[raft.NodeID]uint64{}, 0)
+	p.elect("n1")
+	p.tick("n1") // n2, n3 acknowledge the no-op and switch to pipelining
+	dropped := 0
+	p.filter = func(m raft.Message) (raft.Message, bool) {
+		if m.To == "n2" && len(m.Entries) > 0 && dropped == 0 {
+			dropped++
+			return m, false
+		}
+		return m, true
+	}
+	idx, _, err := p.cores["n1"].Propose([]byte("x"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.run()
+	if dropped != 1 || p.stores["n2"].LastIndex() >= idx {
+		t.Fatalf("setup: dropped=%d n2 last=%d", dropped, p.stores["n2"].LastIndex())
+	}
+	p.tick("n1")
+	p.tick("n1")
+	if p.stores["n2"].LastIndex() != idx || p.cores["n2"].Status().Commit != idx {
+		t.Fatalf("n2 last=%d commit=%d, want %d", p.stores["n2"].LastIndex(), p.cores["n2"].Status().Commit, idx)
+	}
+}
+
+// TestFollowerCatchesUpAfterLongPartition isolates one follower while the
+// rest of the cluster commits thousands of entries, then heals the
+// partition. The follower has been campaigning in the meantime, so it comes
+// back with a much higher term and forces an election (no pre-vote); it
+// cannot win with its short log. It must end up with the full log.
+func TestFollowerCatchesUpAfterLongPartition(t *testing.T) {
+	sim.Seeds(t, func(t *testing.T, seed uint64) {
+		c := sim.New(t, seed, sim.Options{N: 3, MaxEntriesPerMsg: 16})
+		if !c.RunUntil(100, func() bool { _, ok := c.StableLeader(); return ok }) {
+			c.Fatalf("no leader")
+		}
+		l, _ := c.StableLeader()
+		var lagger raft.NodeID
+		for _, id := range c.IDs {
+			if id != l {
+				lagger = id
+				break
+			}
+		}
+		c.Isolate(lagger)
+		const total = 3000
+		for i := 0; i < total; {
+			if _, _, _, ok := c.Propose([]byte(fmt.Sprintf("v%d", i))); ok {
+				i++
+			}
+			if i%20 == 0 {
+				c.Step()
+			}
+		}
+		if !c.RunUntil(500, func() bool { return len(c.Committed()) >= total }) {
+			c.Fatalf("majority did not commit while %s was isolated", lagger)
+		}
+		c.RunTicks(200) // long enough for the isolated node to campaign repeatedly
+		behind := c.Storage(lagger).LastIndex()
+		if c.Core(lagger).Status().Term <= c.Core(l).Status().Term {
+			c.Fatalf("setup: isolated node's term %d did not overtake the leader's %d",
+				c.Core(lagger).Status().Term, c.Core(l).Status().Term)
+		}
+		termBefore := c.Core(lagger).Status().Term
+		c.Heal()
+		start := c.Now()
+		// 400 ticks: over 1000 seeds catch-up took 85-172 ticks (median
+		// 103); backing up one entry per rejection instead of using the
+		// conflict hints takes ~1030, so this also guards fast backtracking.
+		if !c.RunUntil(400, func() bool {
+			st := c.Core(lagger).Status()
+			return c.AllApplied(0) && st.Commit == uint64(len(c.Committed()))
+		}) {
+			c.Fatalf("%s did not catch up: last=%d applied=%d committed=%d",
+				lagger, c.Storage(lagger).LastIndex(), c.Applied(lagger), len(c.Committed()))
+		}
+		c.RunTicks(5)
+		c.CheckLogsIdentical()
+		if seed <= 3 {
+			t.Logf("seed %d: %s was %d entries behind with term %d (cluster at %d); caught up in %d ticks",
+				seed, lagger, len(c.Committed())-int(behind), termBefore,
+				c.Core(l).Status().Term, (c.Now()-start)/10)
+		}
+	})
+}
