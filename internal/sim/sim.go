@@ -542,3 +542,62 @@ func (q *msgQueue) Pop() any {
 	*q = old[:len(old)-1]
 	return f
 }
+
+// ---------------------------------------------------------------------------
+// Client operations
+
+// Propose submits data to the current leader (as returned by Leader). It
+// reports the leader used and the entry's index and term, or ok=false if
+// there is no leader. A proposal may still be lost if leadership changes.
+func (c *Cluster) Propose(data []byte) (leader raft.NodeID, index, term uint64, ok bool) {
+	l, ok := c.Leader()
+	if !ok {
+		return raft.None, 0, 0, false
+	}
+	index, term, err := c.cores[l].Propose(data)
+	if err != nil {
+		c.fatalf("%s Propose: %v", l, err)
+	}
+	c.tracef("PROPOSE %q at %s -> %d@t%d", data, l, index, term)
+	c.afterEvent(l)
+	return l, index, term, true
+}
+
+// Applied returns the index id has applied up to since it last started.
+func (c *Cluster) Applied(id raft.NodeID) uint64 { return c.applied[id] }
+
+// IsCommitted reports whether the entry index@term has been applied by any
+// node, i.e. is known committed.
+func (c *Cluster) IsCommitted(index, term uint64) bool {
+	return index >= 1 && index <= uint64(len(c.committed)) && c.committed[index-1].Term == term
+}
+
+// AllApplied reports whether every live node has applied every entry
+// committed so far, and at least upTo.
+func (c *Cluster) AllApplied(upTo uint64) bool {
+	n := max(upTo, uint64(len(c.committed)))
+	for _, id := range c.IDs {
+		if c.cores[id] != nil && c.applied[id] < n {
+			return false
+		}
+	}
+	return true
+}
+
+// CheckLogsIdentical fails unless every node's log is identical.
+func (c *Cluster) CheckLogsIdentical() {
+	ref, _ := c.stores[c.IDs[0]].Entries(1, c.stores[c.IDs[0]].LastIndex()+1)
+	for _, id := range c.IDs[1:] {
+		s := c.stores[id]
+		got, _ := s.Entries(1, s.LastIndex()+1)
+		if len(got) != len(ref) {
+			c.fatalf("logs differ: %s has %d entries, %s has %d", c.IDs[0], len(ref), id, len(got))
+		}
+		for i := range got {
+			if !sameEntry(got[i], ref[i]) {
+				c.fatalf("logs differ at %d: %s has %s, %s has %s", i+1,
+					c.IDs[0], entryString(ref[i]), id, entryString(got[i]))
+			}
+		}
+	}
+}

@@ -385,3 +385,28 @@ func healAll(c *sim.Cluster) {
 		c.Restart(id)
 	}
 }
+
+// TestElectionCrashChurn crashes and restarts nodes every few substeps,
+// mostly during elections, so that a node often crashes right after voting.
+// A node that forgot its vote on restart could then vote twice in a term.
+func TestElectionCrashChurn(t *testing.T) {
+	sim.Seeds(t, func(t *testing.T, seed uint64) {
+		c := sim.New(t, seed, sim.Options{N: 3, ElectionTick: 5})
+		r := rand.New(rand.NewPCG(seed, 5))
+		for i := 0; i < 3000; i++ {
+			if r.IntN(8) == 0 {
+				id := c.IDs[r.IntN(len(c.IDs))]
+				if c.Up(id) {
+					c.Crash(id)
+				} else {
+					c.Restart(id)
+				}
+			}
+			c.Step()
+		}
+		healAll(c)
+		if !c.RunUntil(300, func() bool { _, ok := c.StableLeader(); return ok }) {
+			c.Fatalf("no stable leader after churn")
+		}
+	})
+}

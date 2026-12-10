@@ -115,9 +115,16 @@ type Core struct {
 }
 
 // progress is the leader's view of one follower (nextIndex/matchIndex).
+//
+// While probing, the leader does not know where the follower's log matches
+// its own: it sends one AppendEntries at a time (on heartbeats and replies)
+// and moves next back on each rejection. Once an AppendEntries succeeds it
+// switches to pipelining: next is advanced optimistically as entries are
+// sent, so new entries go out without waiting for acknowledgements.
 type progress struct {
-	next  uint64
-	match uint64
+	next    uint64
+	match   uint64
+	probing bool
 }
 
 // storageError wraps a Storage failure so it can unwind out of deep
@@ -198,6 +205,35 @@ func (c *Core) CommittedEntries() ([]Entry, error) {
 	return ents, nil
 }
 
+// ErrNotLeader is returned by Propose on a node that is not the leader.
+// Status().Leader names the leader if this node knows it.
+var ErrNotLeader = errors.New("raft: not the leader")
+
+// Propose appends commands to the leader's log and starts replicating them.
+// It returns the index and term of the first new entry; the commands are
+// committed once CommittedEntries returns entries at those indexes with
+// that term. If a different entry shows up at an index (a new leader
+// overwrote it), the command was lost and the client should retry.
+func (c *Core) Propose(data ...[]byte) (index, term uint64, err error) {
+	defer c.guard(&err)
+	if c.broken != nil {
+		return 0, 0, c.broken
+	}
+	if c.role != Leader {
+		return 0, 0, ErrNotLeader
+	}
+	if len(data) == 0 {
+		return 0, 0, errors.New("raft: empty proposal")
+	}
+	first := c.lastIndex() + 1
+	ents := make([]Entry, len(data))
+	for i, d := range data {
+		ents[i] = Entry{Index: first + uint64(i), Term: c.term, Type: EntryNormal, Data: d}
+	}
+	c.appendLeader(ents)
+	return first, c.term, nil
+}
+
 // Tick advances logical time by one tick.
 func (c *Core) Tick() (err error) {
 	defer c.guard(&err)
@@ -205,7 +241,7 @@ func (c *Core) Tick() (err error) {
 		c.heartbeatElapsed++
 		if c.heartbeatElapsed >= c.cfg.HeartbeatTick {
 			c.heartbeatElapsed = 0
-			c.broadcastAppend()
+			c.heartbeat()
 		}
 		return nil
 	}
@@ -383,35 +419,79 @@ func (c *Core) becomeLeader() {
 	c.progress = make(map[NodeID]*progress, len(c.peers))
 	last := c.lastIndex()
 	for _, p := range c.peers {
-		c.progress[p] = &progress{next: last + 1}
+		c.progress[p] = &progress{next: last + 1, probing: true}
 	}
-	c.logInfo("became leader")
-	c.broadcastAppend()
+	c.logInfo("became leader", "last_index", last)
+	// A no-op from the new term lets the leader commit entries from earlier
+	// terms (which it may not count replicas for, Figure 8) and learn the
+	// commit index promptly (§8).
+	c.appendLeader([]Entry{{Index: last + 1, Term: c.term, Type: EntryNoOp}})
+	c.heartbeat() // announce leadership now rather than at the next tick
 }
 
 // ---------------------------------------------------------------------------
-// Log replication (§5.3) -- heartbeats only for now.
+// Log replication (§5.3)
 
-func (c *Core) broadcastAppend() {
+// appendLeader durably appends entries to the leader's own log, then sends
+// them to followers that are pipelining.
+func (c *Core) appendLeader(ents []Entry) {
+	if err := c.storage.Append(ents); err != nil {
+		panic(storageError{err})
+	}
+	last := ents[len(ents)-1].Index
+	self := c.progress[c.id]
+	self.match, self.next = last, last+1
+	c.maybeCommit() // single-node cluster commits immediately
 	for _, p := range c.peers {
-		if p != c.id {
+		if p != c.id && !c.progress[p].probing {
 			c.sendAppend(p)
 		}
+	}
+}
+
+// heartbeat sends AppendEntries to every follower. For a pipelining
+// follower with unacknowledged entries it first rewinds next to match+1:
+// those entries may have been lost, and a heartbeat interval is much longer
+// than a round trip, so resending them is cheap insurance.
+func (c *Core) heartbeat() {
+	for _, p := range c.peers {
+		if p == c.id {
+			continue
+		}
+		pr := c.progress[p]
+		if !pr.probing && pr.next > pr.match+1 {
+			pr.next = pr.match + 1
+		}
+		c.sendAppend(p)
 	}
 }
 
 func (c *Core) sendAppend(to NodeID) {
 	pr := c.progress[to]
 	prev := pr.next - 1
+	last := c.lastIndex()
+	var ents []Entry
+	if pr.next <= last {
+		hi := min(last, prev+uint64(c.cfg.MaxEntriesPerMsg))
+		var err error
+		if ents, err = c.storage.Entries(pr.next, hi+1); err != nil {
+			panic(storageError{err})
+		}
+	}
 	c.send(Message{
 		Type:         MsgAppend,
 		To:           to,
 		PrevLogIndex: prev,
 		PrevLogTerm:  c.termAt(prev),
+		Entries:      ents,
 		LeaderCommit: c.commit,
 	})
+	if !pr.probing && len(ents) > 0 {
+		pr.next = ents[len(ents)-1].Index + 1
+	}
 }
 
+// handleAppend is the receiver side of AppendEntries (Figure 2).
 func (c *Core) handleAppend(m Message) {
 	if c.role == Leader {
 		// Two leaders in one term would violate Election Safety.
@@ -421,10 +501,125 @@ func (c *Core) handleAppend(m Message) {
 		c.becomeFollower(m.Term, m.From)
 	}
 	c.resetElectionTimer()
-	c.send(Message{Type: MsgAppendResp, To: m.From, Success: true, PrevLogIndex: m.PrevLogIndex})
+
+	reply := Message{Type: MsgAppendResp, To: m.From, PrevLogIndex: m.PrevLogIndex}
+	last := c.lastIndex()
+
+	// Consistency check: our log must contain PrevLogIndex with PrevLogTerm.
+	if m.PrevLogIndex > last {
+		reply.ConflictIndex = last + 1
+		c.send(reply)
+		return
+	}
+	if t := c.termAt(m.PrevLogIndex); t != m.PrevLogTerm {
+		// Report the conflicting term and where it starts in our log, so
+		// the leader can skip the whole term in one round trip.
+		first := m.PrevLogIndex
+		for first > 1 && c.termAt(first-1) == t {
+			first--
+		}
+		reply.ConflictTerm = t
+		reply.ConflictIndex = first
+		c.send(reply)
+		return
+	}
+
+	// Find the first entry we do not already have. Entries we have with
+	// the same term are identical (Log Matching), so they are skipped; an
+	// entry with a different term starts a conflict and everything from it
+	// on is replaced. A stale or duplicate message therefore never
+	// truncates anything.
+	for i, e := range m.Entries {
+		if e.Index <= last && c.termAt(e.Index) == e.Term {
+			continue
+		}
+		if e.Index <= c.commit {
+			panic(fmt.Sprintf("raft: %s asked to overwrite committed entry %d (commit %d)",
+				c.id, e.Index, c.commit))
+		}
+		if e.Index <= last {
+			c.logInfo("truncating conflicting entries", "from", e.Index, "last_index", last)
+		}
+		if err := c.storage.Append(m.Entries[i:]); err != nil {
+			panic(storageError{err})
+		}
+		break
+	}
+
+	// Only entries this message vouches for may be marked committed: our
+	// log may hold stale entries beyond them.
+	lastNew := m.PrevLogIndex + uint64(len(m.Entries))
+	if newCommit := min(m.LeaderCommit, lastNew); newCommit > c.commit {
+		c.commit = newCommit
+		c.logDebug("commit advanced")
+	}
+	reply.Success = true
+	reply.MatchIndex = lastNew
+	c.send(reply)
 }
 
-func (c *Core) handleAppendResp(m Message) {}
+func (c *Core) handleAppendResp(m Message) {
+	if c.role != Leader {
+		return
+	}
+	pr := c.progress[m.From]
+	if m.Success {
+		if m.MatchIndex > pr.match {
+			pr.match = m.MatchIndex
+			c.maybeCommit()
+		}
+		pr.next = max(pr.next, pr.match+1)
+		pr.probing = false
+		if pr.next <= c.lastIndex() {
+			c.sendAppend(m.From)
+		}
+		return
+	}
+
+	// Rejected. A rejection at or below match is stale (the follower has
+	// since matched beyond that point); ignore it.
+	if m.PrevLogIndex <= pr.match {
+		return
+	}
+	next := m.ConflictIndex
+	if m.ConflictTerm != 0 {
+		// If we have entries from ConflictTerm, resume right after our last
+		// one; otherwise skip the follower's whole ConflictTerm.
+		for i := min(m.PrevLogIndex, c.lastIndex()); i > 0; i-- {
+			t := c.termAt(i)
+			if t == m.ConflictTerm {
+				next = i + 1
+				break
+			}
+			if t < m.ConflictTerm {
+				break
+			}
+		}
+	}
+	// Never go below match+1 or above the index that was just rejected.
+	next = min(next, m.PrevLogIndex)
+	next = max(next, pr.match+1)
+	pr.next = min(pr.next, next)
+	pr.next = max(pr.next, pr.match+1)
+	pr.probing = true
+	c.sendAppend(m.From)
+}
+
+// maybeCommit advances the commit index to the highest index stored on a
+// majority, but only if that entry is from the current term (§5.4.2,
+// Figure 8). Earlier entries are then committed indirectly.
+func (c *Core) maybeCommit() {
+	matches := make([]uint64, 0, len(c.peers))
+	for _, p := range c.peers {
+		matches = append(matches, c.progress[p].match)
+	}
+	slices.Sort(matches)
+	n := matches[len(matches)-c.quorum] // highest index held by a quorum
+	if n > c.commit && c.termAt(n) == c.term {
+		c.commit = n
+		c.logDebug("commit advanced")
+	}
+}
 
 // ---------------------------------------------------------------------------
 // Helpers
