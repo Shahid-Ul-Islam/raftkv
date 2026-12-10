@@ -1,0 +1,4 @@
+/raftkv-data/
+/bin/
+*.test
+*.out
